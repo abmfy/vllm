@@ -9,11 +9,12 @@ from typing import Any, NamedTuple
 import torch
 
 from vllm.config import CUDAGraphMode, get_current_vllm_config
-from vllm.distributed import get_tp_group
+from vllm.distributed import get_pp_group, get_tp_group
 from vllm.distributed import tensor_model_parallel_all_reduce as all_reduce
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import round_up
 
 from ...ops import attn_res
@@ -166,6 +167,8 @@ class SpecializedDecode:
         # TP1-specialized attention layers (runtime.dep), every step a wide one.
         self.dep = self.tp == 1
         self.hybrid = None
+        # A PP stage runs its own layers on the stock stage inputs and outputs.
+        self.pp = pp = get_pp_group()
         if self.dep:
             self.build_dep(rounded)
             return
@@ -176,13 +179,32 @@ class SpecializedDecode:
             self.hybrid = HybridStep(self, rounded)
             return
         self.build_providers()
-        self.embedding = PreparedEmbedding(backbone.embed_tokens, self.tp, self.rank)
+        self.embedding = None
+        if pp.is_first_rank:
+            self.embedding = PreparedEmbedding(
+                backbone.embed_tokens, self.tp, self.rank
+            )
         self.before = {
             d.layer_idx: PreparedAttnRes.for_target(d, has_delta=d is not layers[0])
             for d in layers
         }
-        # The final AttnRes also applies the backbone's final norm.
-        self.final = PreparedAttnRes.for_target(backbone, final=True)
+        if pp.is_last_rank:
+            # The final AttnRes also applies the backbone's final norm.
+            self.final = PreparedAttnRes.for_target(backbone, final=True)
+        else:
+            # The stage output is the updated prefix alone: an AttnRes over no
+            # saved blocks, whose normalized row is unused.
+            last = layers[-1]
+            weights = (
+                last.self_attention_res_norm.weight,
+                last.self_attention_res_proj.weight,
+                last.input_layernorm.weight,
+            )
+            eps = (
+                last.self_attention_res_norm.variance_epsilon,
+                last.input_layernorm.variance_epsilon,
+            )
+            self.final = PreparedAttnRes(weights, (0, True, -1, False), eps)
         # The next (or final) AttnRes consumes each MoE output from its MoE tail output
         # row.
         self.fused_before = {}
@@ -194,8 +216,12 @@ class SpecializedDecode:
                 self.fused_before[layer.layer_idx] = consumer
         # The AttnRes entering each aux layer (or the final one) also stores the
         # updated prefix: the stock aux stream (prefix sum plus the last MLP output).
-        self.aux_layers = tuple(backbone.aux_hidden_state_layers)
-        end = layers[-1].layer_idx + 1
+        start, end = layers[0].layer_idx, layers[-1].layer_idx + 1
+        self.aux_layers = tuple(
+            i
+            for i in backbone.aux_hidden_state_layers
+            if start < i <= end or (i == start and pp.is_first_rank)
+        )
         for index in self.aux_layers:
             (self.final if index == end else self.before[index]).bind_aux()
         self.bind_statistics_ahead(layers)
@@ -399,7 +425,12 @@ class SpecializedDecode:
 
     def embed_input_ids(self, ids):
         rows = ids.shape[0] if ids.ndim == 1 and ids.is_contiguous() else 0
-        if self.dep or self.hybrid or not 1 <= rows <= PREPARED_MAX:
+        if (
+            self.dep
+            or self.hybrid
+            or self.embedding is None
+            or not 1 <= rows <= PREPARED_MAX
+        ):
             return self.backbone.embed_input_ids(ids)
         table = self.backbone.embed_tokens.weight
         return self.embedding.run(ids, table.new_empty((ids.shape[0], table.shape[1])))
@@ -408,7 +439,7 @@ class SpecializedDecode:
         """This step's decode plan, or None to run the stock forward instead.
 
         Steps that run the stock forward:
-        - pipeline-parallel stage inputs (`intermediate_tensors`);
+        - wide verify steps under pipeline parallelism;
         - token counts without prepared providers (not in `batches`, and not a
           wide verify step: q > 1 and in `wide`, the rows past the step cap
           that some attention layer kind's projection and core take, run_wide);
@@ -426,7 +457,9 @@ class SpecializedDecode:
         """
         b = positions.shape[0]
         wide = b in self.wide
-        if intermediate_tensors is not None or not (b in self.batches or wide):
+        if not (b in self.batches or wide):
+            return None
+        if wide and self.hybrid is None and self.pp.world_size > 1:
             return None
         if not self.kv_prepared:  # KV cache not prepared (memory profiling)
             return None
@@ -448,14 +481,20 @@ class SpecializedDecode:
             return None
         return Step(q, metadata, context.slot_mapping, wide, positions)
 
-    def run(self, step, input_ids, inputs_embeds):
-        """Normalized hidden states (and the aux streams) of a planned step."""
+    def run(self, step, input_ids, inputs_embeds, intermediate_tensors=None):
+        """Normalized hidden states (and the aux streams) of a planned step; a
+        non-last PP stage returns its `IntermediateTensors`."""
         if self.hybrid is not None:
-            return self.hybrid.run(step, input_ids, inputs_embeds)
+            return self.hybrid.run(step, input_ids, inputs_embeds, intermediate_tensors)
         if step.wide:
             return self.run_wide(step, input_ids, inputs_embeds)
-        x = inputs_embeds
-        if x is None:
+        upstream = None
+        if not self.pp.is_first_rank:
+            x = intermediate_tensors["hidden_states"]
+            upstream = intermediate_tensors["residual"]
+        elif inputs_embeds is not None:
+            x = inputs_embeds
+        else:
             x = self.embed_input_ids(input_ids)
         out = torch.empty_like(x)
         # The stock aux streams: the AttnRes prefix entering each aux layer.
@@ -463,6 +502,8 @@ class SpecializedDecode:
         aux = dict(zip(self.aux_layers, aux_out))
         b, q, slots = x.shape[0], step.q, step.slot_mapping
         prefix, blocks = self.prefix[:b], self.blocks[:b]
+        if upstream is not None:
+            blocks[:, : upstream.shape[1]].copy_(upstream)
         first, second = self.hidden[0][:b], self.hidden[1][:b]
         hidden, pre_ready = x, False
         for layer, md in zip(self.layers, step.metadata):
@@ -486,6 +527,14 @@ class SpecializedDecode:
             self.final.run(hidden, prefix, blocks, out, aux.get(index + 1))
         self.prefetch.join()
         self.moe_state.join()
+        if not self.pp.is_last_rank:
+            return IntermediateTensors(
+                {
+                    "hidden_states": prefix,
+                    "residual": blocks,
+                    **self.backbone.pack_local_aux_hidden_states(aux_out),
+                }
+            )
         return (out, aux_out) if aux_out else out
 
     def run_wide(self, step, input_ids, inputs_embeds):

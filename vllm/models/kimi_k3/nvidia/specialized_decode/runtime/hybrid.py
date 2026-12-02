@@ -190,15 +190,26 @@ class HybridStep:
             ):
                 runtime.attention[layer.layer_idx] = HybridAttention(layer, runtime)
 
-    def run(self, step, input_ids, inputs_embeds):
+    def run(self, step, input_ids, inputs_embeds, intermediate_tensors=None):
         """A hybrid step: the stock decoder loop over the group's rows with the
-        specialized attention and the stock MLPs (module docstring)."""
+        specialized attention and the stock MLPs (module docstring). Under pipeline
+        parallelism it runs this stage's layers on the stock stage inputs and
+        outputs, which carry every row on every TP rank."""
+        from vllm.distributed import get_pp_group
+        from vllm.sequence import IntermediateTensors
+
         from ...ops import attn_res
 
         runtime = self.runtime
         backbone = runtime.backbone
-        x = inputs_embeds
-        if x is None:
+        pp = get_pp_group()
+        upstream = None
+        if not pp.is_first_rank:
+            x = intermediate_tensors["hidden_states"]
+            upstream = intermediate_tensors["residual"]
+        elif inputs_embeds is not None:
+            x = inputs_embeds
+        else:
             x = backbone.embed_input_ids(input_ids)
         b, q, slots, positions = x.shape[0], step.q, step.slot_mapping, step.positions
         # MegaMoE reads the shard's padding rows from the forward context (stock SP;
@@ -207,8 +218,11 @@ class HybridStep:
         padding = getattr(context, "is_padding", None)
         if context is not None:
             context.is_padding = sp_padding_mask(padding, x)
-        aux = [x] if backbone.start_layer in runtime.aux_layers else []
+        first = pp.is_first_rank and backbone.start_layer in runtime.aux_layers
+        aux = [x] if first else []
         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
+        if upstream is not None:
+            residual[:, : upstream.shape[1]].copy_(upstream)
         prefix_sum, hidden = x, None
         try:
             for layer, md in zip(runtime.layers, step.metadata):
@@ -238,6 +252,14 @@ class HybridStep:
         finally:
             if context is not None:
                 context.is_padding = padding
+        if not pp.is_last_rank:
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden + prefix_sum,
+                    "residual": residual,
+                    **backbone.pack_local_aux_hidden_states(aux),
+                }
+            )
         final = backbone.output_attn_res_norm
         hidden = attn_res(
             prefix_sum,
